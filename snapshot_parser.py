@@ -1,182 +1,170 @@
 """Imports"""
+import logging
+
+import config
 import exceptions
+
+logger = logging.getLogger(__name__)
 
 
 def exception_handler(snapshot):
-
-    #  Checks to see if snapshot is valid. See exceptions.py for details
     if snapshot.get("allplayers") is None:
         raise exceptions.MatchNotStarted
-    if snapshot.get("map").get("phase") == 'warmup':
+    if snapshot.get("map", {}).get("phase") == "warmup":
         raise exceptions.WarmUp
-    if len(snapshot["allplayers"].keys()) == 0:
+    if len(snapshot["allplayers"]) == 0:
         raise exceptions.EmptyServer
     return snapshot
 
 
 def snapshot_formatter(ssoriginal):
-
-    # Converts Player names to Generic names for easy dict access
-    ss1 = ssoriginal
-    playernames = list(ss1["allplayers"].keys())
-    ss1_ap = ss1["allplayers"]
-    for i in range(len(playernames)):
-        ss1_ap[str("player" + str(i+1))] = ss1_ap.pop(str(playernames[i]))
-    return ss1
+    """Rename player keys to player1…playerN for deterministic dict access."""
+    ss = ssoriginal
+    player_names = list(ss["allplayers"].keys())
+    for i, name in enumerate(player_names):
+        ss["allplayers"][f"player{i + 1}"] = ss["allplayers"].pop(name)
+    return ss
 
 
 def snapshot_arrayfier(snapshot_formatted):
+    """Build the 24-element feature vector expected by the trained model.
 
-    """Creating list of attributes for prediction
-
-    # #  Order of attributes -
-    # # 'map', 'bomb_planted','ct_score', 't_score', 'time_left',
-    # # 'ct_players_alive','t_players_alive', 'ct_health', 't_health',
-    # # 'ct_armor', 't_armor','ct_pistols_special', 't_pistols_special',
-    # # 't_pistols_standard', 'ct_pistols_standard', 'ct_primaries_force',
-    # # 't_primaries_force', 'ct_primaries_fullbuy', 't_primaries_fullbuy',
-    # # 'ct_grenades', 't_grenades', 'ct_helmets', 't_helmets', 'ct_defuse_kits'
-
-    # #  Encoded Lables:Original Values
-    # #  round_winner = {'CT': 0, 'T': 1}
-    # #  map = {'de_cache': 0, 'de_dust2': 1, 'de_inferno': 2, 'de_mirage': 3,
-    # 'de_nuke': 4, 'de_overpass': 5, 'de_train': 6, 'de_vertigo': 7}
-    # #  bomb_planted = {False: 0, True: 1}
+    Attribute order:
+      0  map
+      1  bomb_planted
+      2  ct_score
+      3  t_score
+      4  time_left
+      5  ct_players_alive
+      6  t_players_alive
+      7  ct_health
+      8  t_health
+      9  ct_armor
+      10 t_armor
+      11 ct_pistols_special
+      12 t_pistols_special
+      13 t_pistols_standard
+      14 ct_pistols_standard
+      15 ct_primaries_force
+      16 t_primaries_force
+      17 ct_primaries_fullbuy
+      18 t_primaries_fullbuy
+      19 ct_grenades
+      20 t_grenades
+      21 ct_helmets
+      22 t_helmets
+      23 ct_defuse_kits  (not transmitted by GSI — always 0)
     """
-
     snap = snapshot_formatted
-    predictors = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-         ]
+    predictors = [0] * 24
 
-    # adding var0 - map
-    map_codes = {
-        'de_cache': 0, 'de_dust2': 1, 'de_inferno': 2, 'de_mirage': 3,
-        'de_nuke': 4, 'de_overpass': 5, 'de_train': 6, 'de_vertigo': 7, 'de_ancient': 4
-        }
-    map_string = str(snap["map"]["name"])
-    if map_codes.get(map_string) is None:
-        predictors[0] = 1  # Default Map set to de_dust2 (most balanced map)
-    else:
-        predictors[0] = map_codes.get(map_string)
+    # --- var 0: map ---
+    map_string = snap["map"]["name"]
+    predictors[0] = config.MAP_CODES.get(map_string, config.DEFAULT_MAP_CODE)
+    if map_string not in config.MAP_CODES:
+        logger.debug("Unknown map '%s' — defaulting to code %d", map_string, config.DEFAULT_MAP_CODE)
 
-    # adding var1 - bomb_planted
-    if "bomb" in snap["round"].keys():
+    # --- var 1: bomb planted ---
+    if "bomb" in snap.get("round", {}).keys():
         predictors[1] = 1
 
-    # adding var2,3 - scores
+    # --- vars 2, 3: scores ---
     predictors[2] = snap["map"]["team_ct"]["score"]
     predictors[3] = snap["map"]["team_t"]["score"]
 
-    # adding var4 - time_left
-    predictors[4] = int(float(snap["phase_countdowns"]["phase_ends_in"]))
+    # --- var 4: time left ---
+    try:
+        predictors[4] = int(float(snap["phase_countdowns"]["phase_ends_in"]))
+    except (KeyError, TypeError, ValueError):
+        predictors[4] = 0
 
-    # adding var 5,6,7,8 - players alive and team health
-    counter_t = 0
-    counter_ct = 0
-    health_t = 0
-    health_ct = 0
-    for i in range(len(snap["allplayers"].keys())):
-        if snap["allplayers"][str("player" + str(i + 1))]["state"]["health"] > 0:
-            if snap["allplayers"][str("player" + str(i + 1))]["team"] == "T":
-                counter_t += 1
-                health_t += snap["allplayers"][str("player" + str(i + 1))]["state"]["health"]
-            if snap["allplayers"][str("player" + str(i + 1))]["team"] == "CT":
-                counter_ct += 1
-                health_ct += snap["allplayers"][str("player" + str(i + 1))]["state"]["health"]
+    # --- vars 5-22: single pass over all players ---
+    ct_alive = ct_health = ct_armor = ct_helmets = 0
+    t_alive = t_health = t_armor = t_helmets = 0
+    ct_pistols_special = ct_pistols_standard = 0
+    ct_primaries_force = ct_primaries_fullbuy = ct_grenades = 0
+    t_pistols_special = t_pistols_standard = 0
+    t_primaries_force = t_primaries_fullbuy = t_grenades = 0
 
-    predictors[5] = counter_ct
-    predictors[6] = counter_t
-    predictors[7] = health_ct
-    predictors[8] = health_t
+    players = snap["allplayers"]
+    for i in range(len(players)):
+        player = players[f"player{i + 1}"]
+        state = player.get("state", {})
+        team = player.get("team", "")
+        health = state.get("health", 0)
+        is_ct = team == "CT"
+        is_t = team == "T"
 
-    # adding var 9,10 - armor
-    armor_t = 0
-    armor_ct = 0
+        if health > 0:
+            if is_ct:
+                ct_alive += 1
+                ct_health += health
+            elif is_t:
+                t_alive += 1
+                t_health += health
 
-    for i in range(len(snap["allplayers"].keys())):
-        if snap["allplayers"][str("player" + str(i + 1))]["state"]["armor"] > 0:
-            if snap["allplayers"][str("player" + str(i + 1))]["team"] == "T":
-                armor_t += snap["allplayers"][str("player" + str(i + 1))]["state"]["armor"]
-            if snap["allplayers"][str("player" + str(i + 1))]["team"] == "CT":
-                armor_ct += snap["allplayers"][str("player" + str(i + 1))]["state"]["armor"]
+        armor = state.get("armor", 0)
+        if armor > 0:
+            if is_ct:
+                ct_armor += armor
+            elif is_t:
+                t_armor += armor
 
-    predictors[9] = armor_ct
-    predictors[10] = armor_t
+        if state.get("helmet") is True:
+            if is_ct:
+                ct_helmets += 1
+            elif is_t:
+                t_helmets += 1
 
-    # adding vars 11 to 20 - weapons and grenades
-    ct_pistols_special = 0; t_pistols_special = 0
-    pistols_special = ["weapon_cz75auto", "weapon_elite", 'weapon_r8revolver', 'weapon_deagle', 'weapon_fiveseven',
-                       'weapon_p250', 'weapon_tec9']
-    t_pistols_standard = 0; ct_pistols_standard = 0
-    pistols_standard = ['weapon_usps', 'weapon_glock', 'weapon_hkp2000']
-    ct_primaries_force = 0; t_primaries_force = 0
-    primaries_force = ['weapon_bizon', 'weapon_famas', 'weapon_galilar', 'weapon_mac10', 'weapon_mag7', 'weapon_mp5sd',
-                       'weapon_mp7', 'weapon_mp9', 'weapon_negev', 'weapon_nova', 'weapon_p90', 'weapon_sawedoff',
-                       'weapon_ssg08', 'weapon_ump45', 'weapon_xm1014', ]
-    ct_primaries_fullbuy = 0; t_primaries_fullbuy = 0
-    primaries_fullbuy = ['weapon_ak47', 'weapon_aug', 'weapon_awp', 'weapon_g3sg1', 'weapon_m249', 'weapon_m4a1s', "weapon_m4a1",
-                         "weapon_m4a1_silencer", 'weapon_m4a4', 'weapon_scar20', 'weapon_sg556']
-    ct_grenades = 0; t_grenades = 0
-    grenades = ["weapon_hegrenade", "weapon_frag_grenade", "weapon_flashbang", "weapon_smokegrenade", "weapon_decoy",
-                "weapon_molotov", "weapon_incgrenade", ]
-    ignore = ["weapon_knife", "weapon_knife_t", "weapon_c4"]
-
-    for i in range(len(snap["allplayers"].keys())):
-        player = str("player" + str(i + 1))
-        if snap["allplayers"][player]["team"] == "T":
-            for iterator in range(len(list(snap["allplayers"][player]["weapons"].keys()))):
-                weapon = str("weapon_" + str(iterator))
-                if snap["allplayers"][player]["weapons"][weapon]["name"] in ignore:
-                    continue
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in pistols_special:
+        weapons = player.get("weapons", {})
+        for slot_idx in range(len(weapons)):
+            weapon_name = weapons.get(f"weapon_{slot_idx}", {}).get("name", "")
+            if weapon_name in config.WEAPONS_IGNORE:
+                continue
+            if weapon_name in config.PISTOLS_SPECIAL:
+                if is_ct:
+                    ct_pistols_special += 1
+                elif is_t:
                     t_pistols_special += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in pistols_standard:
+            elif weapon_name in config.PISTOLS_STANDARD:
+                if is_ct:
+                    ct_pistols_standard += 1
+                elif is_t:
                     t_pistols_standard += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in primaries_force:
+            elif weapon_name in config.PRIMARIES_FORCE:
+                if is_ct:
+                    ct_primaries_force += 1
+                elif is_t:
                     t_primaries_force += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in primaries_fullbuy:
+            elif weapon_name in config.PRIMARIES_FULLBUY:
+                if is_ct:
+                    ct_primaries_fullbuy += 1
+                elif is_t:
                     t_primaries_fullbuy += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in grenades:
+            elif weapon_name in config.GRENADES:
+                if is_ct:
+                    ct_grenades += 1
+                elif is_t:
                     t_grenades += 1
 
-        elif snap["allplayers"][player]["team"] == "CT":
-            for iterator in range(len(list(snap["allplayers"][player]["weapons"].keys()))):
-                weapon = str("weapon_" + str(iterator))
-                if snap["allplayers"][player]["weapons"][weapon]["name"] in ignore:
-                    continue
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in pistols_special:
-                    ct_pistols_special += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in pistols_standard:
-                    ct_pistols_standard += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in primaries_force:
-                    ct_primaries_force += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in primaries_fullbuy:
-                    ct_primaries_fullbuy += 1
-                elif snap["allplayers"][player]["weapons"][weapon]["name"] in grenades:
-                    ct_grenades += 1
-
-    weapons_count = [ct_pistols_special, t_pistols_special, t_pistols_standard, ct_pistols_standard,
-                     ct_primaries_force, t_primaries_force, ct_primaries_fullbuy, t_primaries_fullbuy, ct_grenades, t_grenades]
-    predictors[11:21] = weapons_count[0:10]
-
-    # adding vars 21,22 - helmets
-    helmets_t = 0
-    helmets_ct = 0
-
-    for i in range(len(snap["allplayers"].keys())):
-        player = str("player" + str(i + 1))
-        if snap["allplayers"][player]["state"]["helmet"] is True:
-            if snap["allplayers"][player]["team"] == "T":
-                helmets_t += 1
-            if snap["allplayers"][player]["team"] == "CT":
-                helmets_ct += 1
-
-    predictors[21] = helmets_ct
-    predictors[22] = helmets_t
-
-    # adding var23 - defuse kits
-    # # data not transmitted, check it out later
+    predictors[5]  = ct_alive
+    predictors[6]  = t_alive
+    predictors[7]  = ct_health
+    predictors[8]  = t_health
+    predictors[9]  = ct_armor
+    predictors[10] = t_armor
+    predictors[11] = ct_pistols_special
+    predictors[12] = t_pistols_special
+    predictors[13] = t_pistols_standard
+    predictors[14] = ct_pistols_standard
+    predictors[15] = ct_primaries_force
+    predictors[16] = t_primaries_force
+    predictors[17] = ct_primaries_fullbuy
+    predictors[18] = t_primaries_fullbuy
+    predictors[19] = ct_grenades
+    predictors[20] = t_grenades
+    predictors[21] = ct_helmets
+    predictors[22] = t_helmets
+    # predictors[23] = ct_defuse_kits  (not transmitted via GSI)
 
     return predictors
